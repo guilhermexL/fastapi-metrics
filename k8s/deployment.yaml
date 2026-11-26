@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fastapi-metrics
+  labels:
+    app.kubernetes.io/name: fastapi-metrics
+    app.kubernetes.io/component: api
+spec:
+  # 1 worker uvicorn por pod (métricas do prometheus_client são por processo);
+  # para escalar, aumente réplicas em vez de workers
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fastapi-metrics
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0   # nunca reduz a capacidade durante o rollout
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fastapi-metrics
+        app.kubernetes.io/component: api
+    spec:
+      automountServiceAccountToken: false   # a API não fala com o kube-apiserver
+      terminationGracePeriodSeconds: 30
+      # Imagem privada no GHCR? Crie o secret (ver README do k8s) e descomente:
+      # imagePullSecrets:
+      #   - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001    # mesmo UID/GID criado no Dockerfile
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: fastapi-metrics
+      containers:
+        - name: api
+          # Tag definida no kustomization.yaml (prefira a tag sha-xxxxxxx do CI)
+          image: ghcr.io/guilhermexl/fastapi-metrics
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              # O limite de CPU é a referência do alerta de saturação
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            # Dá tempo para o pod sair dos Endpoints antes de receber SIGTERM
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

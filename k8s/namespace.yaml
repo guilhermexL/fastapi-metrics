@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fastapi-metrics
+  labels:
+    app.kubernetes.io/part-of: fastapi-metrics
+    # Pod Security Admission: rejeita pods que não cumpram o perfil "restricted"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: fastapi-metrics
+  labels:
+    # Usado pelo ServiceMonitor para encontrar este Service
+    app.kubernetes.io/name: fastapi-metrics
+    app.kubernetes.io/component: api
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: fastapi-metrics
+  ports:
+    - name: http          # o ServiceMonitor referencia a porta por nome
+      port: 8000
+      targetPort: http
+      protocol: TCP

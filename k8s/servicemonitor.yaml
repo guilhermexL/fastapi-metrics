@@ -1,0 +1,23 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: fastapi-metrics
+  labels:
+    app.kubernetes.io/name: fastapi-metrics
+    # Deve casar com o serviceMonitorSelector do Prometheus.
+    # No kube-prometheus-stack o padrão é "release: <nome-do-release-helm>".
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fastapi-metrics
+  namespaceSelector:
+    matchNames:
+      - fastapi-metrics
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      # Labels namespace/service/pod/job são adicionados automaticamente.
+      # job = nome do Service ("fastapi-metrics"), usado nas regras de alerta.

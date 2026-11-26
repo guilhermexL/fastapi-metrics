@@ -1,0 +1,170 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: fastapi-metrics
+  labels:
+    app.kubernetes.io/name: fastapi-metrics
+    # Deve casar com o ruleSelector do Prometheus (kube-prometheus-stack)
+    release: kube-prometheus-stack
+spec:
+  groups:
+    # ------------------------------------------------------------------
+    # Recording rules: pré-calculam expressões caras/reutilizadas.
+    # Convenção de nome: nivel_de_agregacao:metrica:operacoes
+    # Janela de 5m = 20x o scrape interval (15s) -> rate() estável.
+    # ------------------------------------------------------------------
+    - name: fastapi-metrics.recording
+      interval: 30s
+      rules:
+        # --- CPU (cAdvisor + kube-state-metrics) ---
+        - record: pod:fastapi_cpu_usage_cores:rate5m
+          expr: |
+            sum by (namespace, pod) (
+              rate(container_cpu_usage_seconds_total{namespace="fastapi-metrics", container="api", image!=""}[5m])
+            )
+
+        - record: pod:fastapi_cpu_limit_cores:sum
+          expr: |
+            sum by (namespace, pod) (
+              kube_pod_container_resource_limits{namespace="fastapi-metrics", container="api", resource="cpu", unit="core"}
+            )
+
+        - record: pod:fastapi_cpu_saturation:ratio
+          expr: |
+            pod:fastapi_cpu_usage_cores:rate5m
+              / on (namespace, pod)
+            pod:fastapi_cpu_limit_cores:sum
+
+        - record: pod:fastapi_cpu_throttled_periods:ratio_rate5m
+          expr: |
+            sum by (namespace, pod) (rate(container_cpu_cfs_throttled_periods_total{namespace="fastapi-metrics", container="api"}[5m]))
+              /
+            sum by (namespace, pod) (rate(container_cpu_cfs_periods_total{namespace="fastapi-metrics", container="api"}[5m]))
+
+        # --- HTTP (métricas da própria aplicação) ---
+        # /health é excluído para não diluir a latência real com probes rápidas
+        - record: service:fastapi_http_requests:rate5m
+          expr: |
+            sum by (namespace, service) (
+              rate(http_requests_total{job="fastapi-metrics", path!="/health"}[5m])
+            )
+
+        # Agrega os buckets ANTES do histogram_quantile, mantendo "le"
+        - record: service:fastapi_http_request_duration_seconds:p95_5m
+          expr: |
+            histogram_quantile(0.95,
+              sum by (namespace, service, le) (
+                rate(http_request_duration_seconds_bucket{job="fastapi-metrics", path!="/health"}[5m])
+              )
+            )
+
+        # Fração de requisições acima de 1s (o 1.0 é limite de bucket -> valor exato).
+        # Razões de contadores são agregáveis, ao contrário de quantis.
+        - record: service:fastapi_http_requests_slower_than_1s:ratio_rate5m
+          expr: |
+            1 - (
+              sum by (namespace, service) (
+                rate(http_request_duration_seconds_bucket{job="fastapi-metrics", path!="/health", le=~"1(\\.0)?"}[5m])
+              )
+                /
+              sum by (namespace, service) (
+                rate(http_request_duration_seconds_count{job="fastapi-metrics", path!="/health"}[5m])
+              )
+            )
+
+    # ------------------------------------------------------------------
+    # Alertas: usam as recording rules; "for" evita alertas por picos.
+    # ------------------------------------------------------------------
+    - name: fastapi-metrics.alerts
+      rules:
+        # ---------------- Saturação de CPU ----------------
+        - alert: FastAPICPUSaturationHigh
+          expr: pod:fastapi_cpu_saturation:ratio > 0.8
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "CPU do pod {{ $labels.pod }} acima de 80% do limite"
+            description: >-
+              O pod {{ $labels.namespace }}/{{ $labels.pod }} está usando
+              {{ $value | humanizePercentage }} do limite de CPU há mais de 10 minutos.
+              Considere aumentar réplicas (HPA) ou o limite de CPU.
+            runbook_url: "https://github.com/guilhermexl/fastapi-metrics/blob/main/docs/runbooks.md#fastapicpusaturationhigh"
+
+        - alert: FastAPICPUSaturationCritical
+          expr: pod:fastapi_cpu_saturation:ratio > 0.95
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "CPU do pod {{ $labels.pod }} no limite (>95%)"
+            description: >-
+              O pod {{ $labels.namespace }}/{{ $labels.pod }} está usando
+              {{ $value | humanizePercentage }} do limite de CPU. Latência e
+              probes podem ser afetadas.
+            runbook_url: "https://github.com/guilhermexl/fastapi-metrics/blob/main/docs/runbooks.md#fastapicpusaturationcritical"
+
+        # Throttling degrada a latência mesmo com a média de uso abaixo do limite
+        - alert: FastAPICPUThrottlingHigh
+          expr: pod:fastapi_cpu_throttled_periods:ratio_rate5m > 0.25
+          for: 15m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "CPU throttling alto no pod {{ $labels.pod }}"
+            description: >-
+              {{ $value | humanizePercentage }} dos períodos de CFS do pod
+              {{ $labels.namespace }}/{{ $labels.pod }} estão sendo limitados (throttled).
+            runbook_url: "https://github.com/guilhermexl/fastapi-metrics/blob/main/docs/runbooks.md#fastapicputhrottlinghigh"
+
+        # ---------------- Lentidão nas respostas ----------------
+        # Guarda de tráfego mínimo: com pouco volume o p95 é ruído estatístico
+        - alert: FastAPIHighLatencyP95
+          expr: |
+            service:fastapi_http_request_duration_seconds:p95_5m > 1
+              and on (namespace, service)
+            service:fastapi_http_requests:rate5m > 0.1
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Latência p95 da API acima de 1s"
+            description: >-
+              O p95 de latência do serviço {{ $labels.namespace }}/{{ $labels.service }}
+              está em {{ $value | humanizeDuration }} há mais de 10 minutos.
+            runbook_url: "https://github.com/guilhermexl/fastapi-metrics/blob/main/docs/runbooks.md#fastapihighlatencyp95"
+
+        - alert: FastAPISlowRequestsRatioHigh
+          expr: |
+            service:fastapi_http_requests_slower_than_1s:ratio_rate5m > 0.10
+              and on (namespace, service)
+            service:fastapi_http_requests:rate5m > 0.1
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Mais de 10% das requisições acima de 1s"
+            description: >-
+              {{ $value | humanizePercentage }} das requisições de
+              {{ $labels.namespace }}/{{ $labels.service }} estão levando mais de 1s.
+            runbook_url: "https://github.com/guilhermexl/fastapi-metrics/blob/main/docs/runbooks.md#fastapislowrequestsratiohigh"
+
+        # ---------------- Meta-alerta ----------------
+        # Sem scrape, todos os alertas acima ficam "silenciosos": detecte isso
+        - alert: FastAPIMetricsAbsent
+          expr: absent(up{job="fastapi-metrics"} == 1)
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Nenhum target da fastapi-metrics sendo raspado"
+            description: >-
+              O Prometheus não tem nenhum target UP para job="fastapi-metrics".
+              Verifique pods, Service e o label "release" do ServiceMonitor.
+            runbook_url: "https://github.com/guilhermexl/fastapi-metrics/blob/main/docs/runbooks.md#fastapimetricsabsent"
